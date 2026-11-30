@@ -11,6 +11,7 @@ type Step struct {
 	Name     string            `json:"name"`
 	Root     string            `json:"root"`    // hex world hash
 	Effects  int               `json:"effects"` // effect count at end of step
+	Actor    string            `json:"actor,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
@@ -48,4 +49,6 @@ type Check struct {
 type Bundle struct {
 	Recording Recording
 	Store     vfs.Store
+	Signature []byte // Detached Ed25519 signature if present in bundle (M4 FR-4.8)
+	Verified  bool   // True if the signature was cryptographically verified against a public key
 }

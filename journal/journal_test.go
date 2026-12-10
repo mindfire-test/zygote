@@ -356,3 +356,56 @@ func TestReplay_InterleavedTimeout(t *testing.T) {
 		t.Fatalf("Expected ClassEffectMismatch, got %v", divErr.Class)
 	}
 }
+
+func TestReplayer_Substitute(t *testing.T) {
+	rec := journal.NewRecorder()
+	chunks := []int{10, 5}
+	_, _, err := rec.RecordChunksWithActor("worker-1", "model", "prompt", func() ([]byte, []int, error) {
+		return []byte("streaming chunk"), chunks, nil
+	})
+	if err != nil {
+		t.Fatalf("RecordChunksWithActor failed: %v", err)
+	}
+
+	entries := rec.Entries()
+	if len(entries) != 1 || len(entries[0].Chunks) != 2 {
+		t.Fatalf("expected 1 entry with 2 chunks, got %+v", entries)
+	}
+
+	replayer := journal.NewReplayer(entries)
+
+	// Substitute with replacement value
+	substVal := []byte("what-if replacement")
+	if err := replayer.Substitute(0, substVal); err != nil {
+		t.Fatalf("Substitute failed: %v", err)
+	}
+
+	// Verify streaming chunks are dropped (FR-2.8, FR-5.7) while original slice is untouched
+	actorEntries := replayer.ActorEntries("worker-1")
+	if len(actorEntries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(actorEntries))
+	}
+	if actorEntries[0].Chunks != nil {
+		t.Fatalf("expected chunks to be nil after substitution, got %v", actorEntries[0].Chunks)
+	}
+	if len(entries[0].Chunks) != 2 {
+		t.Fatalf("original entries slice was mutated: %+v", entries[0])
+	}
+	if string(actorEntries[0].Value) != "what-if replacement" {
+		t.Fatalf("expected substituted value, got %s", string(actorEntries[0].Value))
+	}
+
+	// Replay and verify returned value is substituted and chunks are nil
+	val, outChunks, err := replayer.ReplayChunksWithActor("worker-1", "model", "prompt")
+	if err != nil {
+		t.Fatalf("ReplayChunksWithActor failed: %v", err)
+	}
+	if string(val) != "what-if replacement" || outChunks != nil {
+		t.Fatalf("expected (%q, nil), got (%q, %v)", "what-if replacement", string(val), outChunks)
+	}
+
+	// Non-existent sequence number fails closed
+	if err := replayer.Substitute(999, []byte("fail")); err == nil {
+		t.Fatal("expected error substituting non-existent sequence number")
+	}
+}

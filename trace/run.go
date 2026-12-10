@@ -1,9 +1,12 @@
 package trace
 
 import (
+	"cmp"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/mindfire/zygote/journal"
 	"github.com/mindfire/zygote/vfs"
@@ -12,6 +15,7 @@ import (
 // RunRecorder orchestrates the agent's live filesystem (World) and its
 // nondeterministic effects (Journal), allowing discrete Steps to be captured.
 type RunRecorder struct {
+	store    vfs.Store
 	world    *vfs.World
 	journal  *journal.Recorder
 	steps    []Step
@@ -23,6 +27,7 @@ type RunRecorder struct {
 // Record begins a new trace tracking session on top of a store.
 func Record(store vfs.Store, opts ...Option) *RunRecorder {
 	r := &RunRecorder{
+		store:   store,
 		world:   vfs.NewWorld(store),
 		journal: journal.NewRecorder(),
 		steps:   make([]Step, 0),
@@ -189,6 +194,7 @@ func (r Recording) AllSteps() []Step {
 
 // RunReplayer orchestrates the replay of a run, checking step boundaries against a Bundle.
 type RunReplayer struct {
+	store    vfs.Store
 	bundle   *Bundle
 	replayer *journal.Replayer
 	world    *vfs.World
@@ -196,13 +202,53 @@ type RunReplayer struct {
 	stepIdx  int
 	effects  int
 	auto     bool
+	subst    *Substitution
 }
 
 // Replay initializes a RunReplayer from a Bundle.
 func Replay(store vfs.Store, bundle *Bundle) (*RunReplayer, error) {
+	return ReplayWithSubstitution(store, bundle, nil)
+}
+
+// ReplayWithSubstitution initializes a RunReplayer from a Bundle, optionally applying
+// an in-memory substitution of a recorded effect (FR-5.7).
+// The substitution is strictly in-memory and never alters the original bundle or storage objects.
+// If the substituted effect had streaming chunks (FR-2.8), they are dropped; if its
+// original value was stored in CAS (FR-2.9), the reference is cleared in favor of the
+// substituted in-memory bytes.
+func ReplayWithSubstitution(store vfs.Store, bundle *Bundle, subst *Substitution) (*RunReplayer, error) {
 	allSteps := bundle.Recording.AllSteps()
 	if len(allSteps) == 0 {
 		return nil, fmt.Errorf("bundle has no steps")
+	}
+
+	effects := bundle.Recording.Effects
+	if subst != nil {
+		if subst.Seq < 0 {
+			return nil, fmt.Errorf("invalid effect sequence %d", subst.Seq)
+		}
+		cloned := make([]journal.Entry, len(effects))
+		found := false
+		for i, e := range effects {
+			e.Value = append([]byte(nil), e.Value...)
+			e.Chunks = append([]int(nil), e.Chunks...)
+			if e.Seq == subst.Seq {
+				if subst.Value == nil {
+					e.Value = []byte{}
+				} else {
+					e.Value = append([]byte(nil), subst.Value...)
+				}
+				e.ValueRef = ""
+				e.ValueSize = 0
+				e.Chunks = nil
+				found = true
+			}
+			cloned[i] = e
+		}
+		if !found {
+			return nil, fmt.Errorf("effect sequence %d not found in recording", subst.Seq)
+		}
+		effects = cloned
 	}
 
 	// Initialize the world at the first step
@@ -221,15 +267,22 @@ func Replay(store vfs.Store, bundle *Bundle) (*RunReplayer, error) {
 	})
 
 	r := &RunReplayer{
+		store:    store,
 		bundle:   bundle,
-		replayer: journal.NewReplayer(bundle.Recording.Effects, resolver),
+		replayer: journal.NewReplayer(effects, resolver),
 		world:    world,
 		allSteps: allSteps,
 		stepIdx:  1, // We start checking from step 1 (step 0 is the init state)
 		auto:     bundle.Recording.Meta[autoStepMetaKey] == "true",
+		subst:    subst,
 	}
 	r.replayer.SetStep(r.stepIdx)
 	return r, nil
+}
+
+// Substitution returns the active effect substitution applied to this replay session, or nil if none.
+func (r *RunReplayer) Substitution() *Substitution {
+	return r.subst
 }
 
 // Replayer returns the underlying effect replayer.
@@ -326,11 +379,69 @@ func (r *RunReplayer) StepWithParent(name, actor string, parentID *int) (Check, 
 	r.stepIdx++
 	r.replayer.SetStep(r.stepIdx)
 	if !chk.Match {
+		msg := fmt.Sprintf("world hash mismatch: expected %x, got %x", expectedHash[:], actualSnap.Root[:])
+		diffs := worldDiff(r.store, chk.Expected, chk.Actual)
+		if len(diffs) > 0 {
+			msg += " (diff: " + formatFileDiffs(diffs, 10) + ")"
+		}
 		return chk, &journal.DivergenceError{
 			Class:   journal.ClassWorldMismatch,
-			Message: fmt.Sprintf("world hash mismatch: expected %x, got %x", expectedHash[:], actualSnap.Root[:]),
+			Message: msg,
 			Step:    chk.N,
+			Diff:    diffs,
 		}
 	}
 	return chk, nil
+}
+
+func worldDiff(store vfs.Store, expected, actual vfs.Snapshot) []journal.FileDiff {
+	changes, err := vfs.Diff(store, expected, actual)
+	if err != nil || len(changes) == 0 {
+		return nil
+	}
+	slices.SortFunc(changes, func(a, b vfs.Change) int {
+		if c := cmp.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Kind, b.Kind)
+	})
+	diffs := make([]journal.FileDiff, 0, len(changes))
+	for _, c := range changes {
+		var kind string
+		switch c.Kind {
+		case vfs.Added:
+			kind = "added"
+		case vfs.Modified:
+			kind = "modified"
+		case vfs.Deleted:
+			kind = "deleted"
+		default:
+			kind = "modified"
+		}
+		diffs = append(diffs, journal.FileDiff{Path: c.Path, Kind: kind})
+	}
+	return diffs
+}
+
+func formatFileDiffs(diffs []journal.FileDiff, limit int) string {
+	n := len(diffs)
+	shown := n
+	if limit > 0 && shown > limit {
+		shown = limit
+	}
+	parts := make([]string, 0, shown+1)
+	for _, d := range diffs[:shown] {
+		prefix := "~"
+		switch d.Kind {
+		case "added":
+			prefix = "+"
+		case "deleted":
+			prefix = "-"
+		}
+		parts = append(parts, prefix+d.Path)
+	}
+	if n > shown {
+		parts = append(parts, fmt.Sprintf("... (+%d more)", n-shown))
+	}
+	return strings.Join(parts, ", ")
 }

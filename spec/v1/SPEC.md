@@ -306,6 +306,13 @@ In multi-agent and multi-threaded agent systems, concurrent actors submit non-de
 2. **Recorded Interleaving Schedule:** The global effect log preserves the exact interleaving order `seq` (0, 1, 2...).
 3. **Deterministic Replay Scheduler:** When multiple actors issue concurrent requests during replay, the scheduler substitutes effects according to the recorded interleaving schedule, ensuring deterministic replay regardless of thread timing variations.
 
+### 5.2 What-If Replay with Effect Substitution (FR-5.7)
+What-if replay allows evaluating alternate agent behavior by substituting an effect value in memory (`zyg replay <bundle> --substitute <seq>=<file>`):
+1. **In-Memory Only:** The substitution occurs strictly in memory during replay. The original bundle archive and storage objects are never mutated (PR-2).
+2. **Streaming Chunk Invalidation:** If the original effect had streaming chunks (FR-2.8), they are cleared for the substituted value.
+3. **Purity Preservation:** Replay stays pure (PR-1, FR-5.4) with zero model or network calls. Steps before the substituted effect must match. Divergence downstream is reported at the exact step where world hash or effect sequence differs.
+4. **Stable Schema:** Replay machine-readable JSON output (`--json`) includes substitution details (`seq` and `bytes`) while keeping the schema backwards-compatible and stable (FR-5.6).
+
 ---
 
 ## 6. Divergence Taxonomy & Semantics
@@ -330,3 +337,23 @@ A conforming implementation of Zygote:
 2. Must validate bundles per §4, accepting valid bundles and rejecting corrupt, truncated, or traversal bundles matching fixtures in `spec/conformance/bundles/`.
 3. Must reproduce the exact divergence classification verdicts on replaying recordings in `spec/conformance/recordings/`.
 4. Must pass all test vectors in `spec/conformance/` without error.
+5. Must validate Source adapters against the Adapter Conformance Suite (`source/conformance` or `spec/conformance/adapter`, FR-7.8).
+
+---
+
+## 8. Source Adapter Conformance (FR-7.8, §8.5, §11.5)
+
+To guarantee universal runtime-agnostic recording across sandboxes and environments (localdir, agentOS, E2B, Daytona, OCI):
+1. **Load and Apply Roundtrip:**
+   - `Load(ctx, w)` must faithfully ingest environment state into `vfs.World`.
+   - `Apply(ctx, w)` must apply mutations from `vfs.World` back to the target sandbox or directory.
+2. **Path Traversal Protection (FR-7.5, NFR-4.1):**
+   - Adapters must strictly reject directory traversals (`..`), absolute path escapes, and null-byte injection during `Apply` with `source.ErrPathEscape`.
+3. **Boundaries and Exclusions (FR-7.2, FR-7.3):**
+   - Files exceeding `MaxFileSize` must be skipped and recorded in `ExcludedPaths`.
+   - Paths matching `ExcludeGlobs` patterns must be skipped.
+4. **Honest Fidelity Declaration (FR-7.7):**
+   - Must export a valid `Fidelity` declaration with tier `TierA`, `TierB`, or `TierC`.
+   - `limitations` must document non-captured capabilities (e.g., file permissions, transient memory, MaxFileSize, exclude globs).
+5. **Context Responsiveness:**
+   - Both `Load` and `Apply` must immediately abort when context is canceled.

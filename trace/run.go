@@ -196,13 +196,43 @@ type RunReplayer struct {
 	stepIdx  int
 	effects  int
 	auto     bool
+	subst    *Substitution
 }
 
 // Replay initializes a RunReplayer from a Bundle.
 func Replay(store vfs.Store, bundle *Bundle) (*RunReplayer, error) {
+	return ReplayWithSubstitution(store, bundle, nil)
+}
+
+// ReplayWithSubstitution initializes a RunReplayer from a Bundle, optionally applying
+// an in-memory substitution of a recorded effect (FR-5.7).
+// The substitution is strictly in-memory and never alters the original bundle or storage objects.
+func ReplayWithSubstitution(store vfs.Store, bundle *Bundle, subst *Substitution) (*RunReplayer, error) {
 	allSteps := bundle.Recording.AllSteps()
 	if len(allSteps) == 0 {
 		return nil, fmt.Errorf("bundle has no steps")
+	}
+
+	effects := bundle.Recording.Effects
+	if subst != nil {
+		targetIdx := -1
+		for i, eff := range bundle.Recording.Effects {
+			if eff.Seq == subst.Seq {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx == -1 {
+			return nil, fmt.Errorf("effect sequence %d not found in recording", subst.Seq)
+		}
+
+		cloned := make([]journal.Entry, len(bundle.Recording.Effects))
+		copy(cloned, bundle.Recording.Effects)
+		cloned[targetIdx].Value = append([]byte(nil), subst.Value...)
+		cloned[targetIdx].ValueRef = ""
+		cloned[targetIdx].ValueSize = 0
+		cloned[targetIdx].Chunks = nil
+		effects = cloned
 	}
 
 	// Initialize the world at the first step
@@ -222,14 +252,20 @@ func Replay(store vfs.Store, bundle *Bundle) (*RunReplayer, error) {
 
 	r := &RunReplayer{
 		bundle:   bundle,
-		replayer: journal.NewReplayer(bundle.Recording.Effects, resolver),
+		replayer: journal.NewReplayer(effects, resolver),
 		world:    world,
 		allSteps: allSteps,
 		stepIdx:  1, // We start checking from step 1 (step 0 is the init state)
 		auto:     bundle.Recording.Meta[autoStepMetaKey] == "true",
+		subst:    subst,
 	}
 	r.replayer.SetStep(r.stepIdx)
 	return r, nil
+}
+
+// Substitution returns the active effect substitution applied to this replay session, or nil if none.
+func (r *RunReplayer) Substitution() *Substitution {
+	return r.subst
 }
 
 // Replayer returns the underlying effect replayer.

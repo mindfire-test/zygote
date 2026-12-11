@@ -197,17 +197,20 @@ type Replayer struct {
 
 // NewReplayer initializes a replayer with a pre-recorded log.
 func NewReplayer(entries []Entry, opts ...ReplayOption) *Replayer {
+	cloned := make([]Entry, len(entries))
+	copy(cloned, entries)
+
 	r := &Replayer{
-		entries:      entries,
+		entries:      cloned,
 		actorStreams: make(map[string][]Entry),
 		actorPos:     make(map[string]int),
-		schedule:     make([]string, len(entries)),
+		schedule:     make([]string, len(cloned)),
 		wakeCh:       make(chan struct{}),
 		mode:         SchedulerStrict,
 		timeout:      5 * time.Second,
 	}
 
-	for i, e := range entries {
+	for i, e := range cloned {
 		norm := normalizeActor(e.Actor)
 		r.actorStreams[norm] = append(r.actorStreams[norm], e)
 		r.schedule[i] = norm
@@ -224,6 +227,46 @@ func (r *Replayer) SetStep(step int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.step = step
+}
+
+// Substitute replaces the recorded value for the effect with sequence seq in memory (FR-5.7).
+// If the effect had streaming chunks (FR-2.8) or a CAS value_ref (FR-2.9), they are cleared.
+// Returns an error if the sequence number is not found.
+func (r *Replayer) Substitute(seq int, val []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	valCopy := append([]byte(nil), val...)
+
+	found := false
+	for i := range r.entries {
+		if r.entries[i].Seq == seq {
+			r.entries[i].Value = valCopy
+			r.entries[i].ValueRef = ""
+			r.entries[i].ValueSize = 0
+			r.entries[i].Chunks = nil
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("effect sequence %d not found in journal", seq)
+	}
+
+	for actor, stream := range r.actorStreams {
+		for i := range stream {
+			if stream[i].Seq == seq {
+				stream[i].Value = valCopy
+				stream[i].ValueRef = ""
+				stream[i].ValueSize = 0
+				stream[i].Chunks = nil
+				r.actorStreams[actor] = stream
+				break
+			}
+		}
+	}
+
+	return nil
 }
 
 // SetSchedulerMode sets the replay scheduler mode (Strict or Relaxed).
